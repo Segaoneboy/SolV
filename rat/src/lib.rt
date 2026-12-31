@@ -1,0 +1,305 @@
+//! Vouchers that a shop sells for SOL. The SOL waits in the shop's vault until the shop redeems
+//! a unit, or the buyer takes a refund.
+//!
+//! Stands in for `programs/rwa` of Segaoneboy/SolV.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use rat_sdk::{
+    anchor::*, anchor_instructions, anchor_state, part, pda, refuse, same, system, sysvar, Account, Address, Args, Input,
+    InputRest, I64, U16, U64,
+};
+
+const NO_UNITS_LEFT: u64 = 6000;
+const NOT_ENOUGH_UNITS: u64 = 6001;
+const EXPIRED: u64 = 6002;
+const PAUSED: u64 = 6003;
+const NOTHING_TO_REFUND: u64 = 6004;
+const MATH_OVERFLOW: u64 = 6005;
+
+const HAS_ONE: u64 = 2001;
+const RAW: u64 = 2003;
+const WRONG_ADDRESS: u64 = 2012;
+const WRONG_SPACE: u64 = 2019;
+const DOES_NOT_FIT: u64 = 3004;
+
+const CONFIG: u64 = u64::from_le_bytes([108, 175, 43, 22, 132, 228, 138, 40]);
+/// Six texts of any length come between the authority and the terms.
+const TEXTS: usize = 40;
+const CONFIG_SPACE: usize = 1170;
+
+part! {
+    /// What a config holds after its texts.
+    struct Terms {
+        unit_price: U64,
+        total_units: U16,
+        remaining_units: U16,
+        expiry_date: I64,
+        is_active: u8,
+        vault: Address,
+        bump: u8,
+    }
+}
+const TERMS: usize = core::mem::size_of::<Terms>();
+
+anchor_state! {
+    struct UserVoucher = [127, 176, 109, 139, 21, 224, 171, 45]; {
+        owner: Address,
+        config: Address,
+        remaining_units: U16,
+    }
+}
+
+anchor_instructions! {
+    [63, 32, 98, 163, 253, 60, 197, 211] => initialize_voucher,
+    [192, 240, 120, 12, 107, 44, 155, 88] => purchase_voucher,
+    [96, 16, 230, 3, 2, 123, 136, 72] => redeem_unit,
+    [234, 86, 236, 241, 216, 155, 25, 84] => refund_and_close,
+    [51, 157, 191, 23, 239, 202, 160, 93] => toggle_active,
+}
+
+/// Where the text that starts at `at` ends.
+#[inline(always)]
+fn text_end(data: &[u8], at: usize) -> Option<usize> {
+    let len = data.get(at..)?.first_chunk::<4>()?;
+    let end = at + 4 + u32::from_le_bytes(*len) as usize;
+    if end <= data.len() { Some(end) } else { None }
+}
+
+/// Checks that this is one of our configs, and finds its terms.
+fn terms_at(config: &Account, program: &Address) -> Result<usize, u64> {
+    if !same(config.owner(), program) {
+        let unused = config.lamports() == 0 && same(config.owner(), &system::SYSTEM);
+        return Err(if unused { NOT_INITIALIZED } else { NOT_THIS_PROGRAM });
+    }
+    let data = config.data();
+    let Some(tag) = data.first_chunk::<8>() else { return Err(refuse(NO_TAG)) };
+    if u64::from_le_bytes(*tag) != CONFIG {
+        return Err(refuse(WRONG_TAG));
+    }
+    let (mut at, mut i) = (TEXTS, 0);
+    while i < 6 {
+        let Some(end) = text_end(data, at) else { return Err(refuse(BAD_STATE)) };
+        at = end;
+        i += 1;
+    }
+    if data.len() - at < TERMS { Err(refuse(BAD_STATE)) } else { Ok(at) }
+}
+
+/// The terms at `at`, where `terms_at` found them.
+#[inline(always)]
+fn terms(config: &mut Account, at: usize) -> &mut Terms {
+    let data = &mut config.data_mut()[at..at + TERMS];
+    // A `Terms` can be any bytes, at any address.
+    unsafe { &mut *(data.as_mut_ptr() as *mut Terms) }
+}
+
+#[inline(always)]
+fn authority(config: &Account) -> Result<&Address, u64> {
+    config.data()[8..].first_chunk::<32>().ok_or(BAD_STATE)
+}
+
+/// Checks the vault of this config, and gives its bump.
+#[inline(always)]
+fn vault_bump(vault: &Account, config: &Address, program: &Address) -> Result<u8, u64> {
+    let (address, bump) = pda::find(&[b"vault", config], program)?;
+    if same(vault.key(), &address) { Ok(bump) } else { Err(refuse(WRONG_SEEDS)) }
+}
+
+/// Accounts: config (new), vault, authority (signs, pays), system program.
+/// Data: id, name, description, image, document's hash and address, price, units, last day.
+fn initialize_voucher(input: Input<4>) -> Result<(), u64> {
+    let Input { accounts: [mut config, vault, mut payer, system], data, program } = input;
+    let (mut end, mut i) = (0, 0);
+    while i < 6 {
+        let Some(next) = text_end(data, end) else { return Err(refuse(BAD_ARGUMENTS)) };
+        if core::str::from_utf8(&data[end + 4..next]).is_err() {
+            return Err(refuse(BAD_ARGUMENTS));
+        }
+        end = next;
+        i += 1;
+    }
+    let texts = &data[..end];
+    let mut args = Args::new(&data[end..]);
+    let price = args.u64().map_err(|_| BAD_ARGUMENTS)?;
+    let units = args.u16().map_err(|_| BAD_ARGUMENTS)?;
+    let expiry = args.i64().map_err(|_| BAD_ARGUMENTS)?;
+    let id_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let id = &data[4..4 + id_len];
+
+    signer(&payer)?;
+    system_program(&system)?;
+    let (address, bump) = pda::find(&[b"config", id], program)?;
+    if !same(config.key(), &address) {
+        return Err(refuse(WRONG_SEEDS));
+    }
+    writable(&config)?;
+    writable(&payer)?;
+    vault_bump(&vault, &address, program)?;
+    writable(&vault)?;
+    if TEXTS + texts.len() + TERMS > CONFIG_SPACE {
+        return Err(refuse(DOES_NOT_FIT));
+    }
+    system::create(&mut payer, &mut config, CONFIG_SPACE as u64, program, &[&[b"config", id, &[bump]]])?;
+
+    let data = config.data_mut();
+    data[..8].copy_from_slice(&CONFIG.to_le_bytes());
+    data[8..40].copy_from_slice(payer.key());
+    data[TEXTS..TEXTS + texts.len()].copy_from_slice(texts);
+    *terms(&mut config, TEXTS + texts.len()) = Terms {
+        unit_price: U64::new(price),
+        total_units: U16::new(units),
+        remaining_units: U16::new(units),
+        expiry_date: I64::new(expiry),
+        is_active: 1,
+        vault: *vault.key(),
+        bump,
+    };
+    Ok(())
+}
+
+/// Accounts: buyer (signs, pays), config, the buyer's voucher, vault, system program. Data: units.
+fn purchase_voucher(input: Input<5>) -> Result<(), u64> {
+    let Input { accounts: [mut buyer, mut config, mut voucher, mut vault, system], data, program } = input;
+    let units = Args::new(data).u16().map_err(|_| BAD_ARGUMENTS)?;
+    signer(&buyer)?;
+    let at = terms_at(&config, program)?;
+    system_program(&system)?;
+
+    if same(voucher.owner(), &system::SYSTEM) {
+        let (address, bump) = pda::find(&[b"user_voucher", buyer.key(), config.key()], program)?;
+        if !same(voucher.key(), &address) {
+            return Err(refuse(WRONG_SEEDS));
+        }
+        let seeds: &[&[u8]] = &[b"user_voucher", &{ *buyer.key() }, config.key(), &[bump]];
+        system::create(&mut buyer, &mut voucher, UserVoucher::SPACE, program, &[seeds])?;
+        let new = UserVoucher { owner: *buyer.key(), config: *config.key(), remaining_units: U16::new(0) };
+        voucher.store_anchor(program, new)?;
+    } else {
+        voucher.load_anchor::<UserVoucher>(program)?;
+        if !same(voucher.key(), &pda::find(&[b"user_voucher", buyer.key(), config.key()], program)?.0) {
+            return Err(refuse(WRONG_SEEDS));
+        }
+        if voucher.data().len() as u64 != UserVoucher::SPACE {
+            return Err(refuse(WRONG_SPACE));
+        }
+    }
+    writable(&buyer)?;
+    writable(&config)?;
+    writable(&voucher)?;
+    writable(&vault)?;
+
+    let terms = terms(&mut config, at);
+    // `initialize_voucher` checked this address before it stored it.
+    if !same(vault.key(), &terms.vault) {
+        return Err(refuse(WRONG_SEEDS));
+    }
+    if terms.is_active == 0 {
+        return Err(refuse(PAUSED));
+    }
+    if sysvar::clock().time >= terms.expiry_date.get() {
+        return Err(refuse(EXPIRED));
+    }
+    let Some(left) = terms.remaining_units.get().checked_sub(units) else { return Err(refuse(NOT_ENOUGH_UNITS)) };
+    let cost = terms.unit_price.get().checked_mul(units as u64).ok_or_else(|| refuse(MATH_OVERFLOW))?;
+    terms.remaining_units.set(left);
+    system::transfer(&mut buyer, &mut vault, cost)?;
+    let held = voucher.load_anchor_mut::<UserVoucher>(program)?;
+    let sum = held.remaining_units.get().checked_add(units).ok_or_else(|| refuse(OVERFLOW))?;
+    held.remaining_units.set(sum);
+    Ok(())
+}
+
+/// Accounts: authority (signs), config, the owner's voucher, owner, vault, system program.
+/// Data: owner, units. The authority may be the owner too.
+fn redeem_unit(input: InputRest<3>) -> Result<(), u64> {
+    const OWNER: usize = 0;
+    const VAULT: usize = 1;
+    const SYSTEM: usize = 2;
+    let InputRest { accounts: mut named, rest, data, program } = input;
+    let mut args = Args::new(data);
+    let owner = args.address().map_err(|_| BAD_ARGUMENTS)?;
+    let units = args.u16().map_err(|_| BAD_ARGUMENTS)?;
+
+    signer(&named[0])?;
+    let at = terms_at(&named[1], program)?;
+    let held = *named[2].load_anchor::<UserVoucher>(program)?;
+    system_program(rest.get(&named, SYSTEM)?)?;
+    writable(&named[0])?;
+    if !same(authority(&named[1])?, named[0].key()) {
+        return Err(refuse(RAW));
+    }
+    writable(&named[1])?;
+    let config = *named[1].key();
+    if !same(named[2].key(), &pda::find(&[b"user_voucher", owner, &config], program)?.0) {
+        return Err(refuse(WRONG_SEEDS));
+    }
+    writable(&named[2])?;
+    let recipient = rest.get(&named, OWNER)?;
+    writable(recipient)?;
+    if !same(recipient.key(), &held.owner) {
+        return Err(refuse(WRONG_ADDRESS));
+    }
+    let vault = rest.get(&named, VAULT)?;
+    let bump = vault_bump(vault, &config, program)?;
+    writable(vault)?;
+
+    let Some(left) = held.remaining_units.get().checked_sub(units) else { return Err(refuse(NO_UNITS_LEFT)) };
+    let price = terms(&mut named[1], at).unit_price.get();
+    let pay = price.checked_mul(units as u64).ok_or_else(|| refuse(MATH_OVERFLOW))?;
+    named[2].load_anchor_mut::<UserVoucher>(program)?.remaining_units.set(left);
+
+    // The System program's transfer: its number, then the lamports.
+    let mut data = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    data[4..].copy_from_slice(&pay.to_le_bytes());
+    let pass = [(3 + VAULT, true, true), (0, true, false)];
+    rest.invoke(&mut named, &system::SYSTEM, pass, &data, &[&[b"vault", &config, &[bump]]])?;
+    if left == 0 {
+        rest.close(&mut named, 2, OWNER)?;
+    }
+    Ok(())
+}
+
+/// Accounts: buyer (signs), config, the buyer's voucher, vault, system program.
+fn refund_and_close(input: Input<5>) -> Result<(), u64> {
+    let Input { accounts: [mut buyer, mut config, voucher, mut vault, system], program, .. } = input;
+    signer(&buyer)?;
+    let at = terms_at(&config, program)?;
+    let units = voucher.load_anchor::<UserVoucher>(program)?.remaining_units.get();
+    system_program(&system)?;
+    writable(&buyer)?;
+    writable(&config)?;
+    if !same(voucher.key(), &pda::find(&[b"user_voucher", buyer.key(), config.key()], program)?.0) {
+        return Err(refuse(WRONG_SEEDS));
+    }
+    writable(&voucher)?;
+    let bump = vault_bump(&vault, config.key(), program)?;
+    writable(&vault)?;
+
+    let refund = terms(&mut config, at).unit_price.get().checked_mul(units as u64).ok_or_else(|| refuse(MATH_OVERFLOW))?;
+    if refund == 0 {
+        return Err(refuse(NOTHING_TO_REFUND));
+    }
+    system::transfer_signed(&mut vault, &mut buyer, refund, &[&[b"vault", config.key(), &[bump]]])?;
+    let terms = terms(&mut config, at);
+    let left = terms.remaining_units.get().checked_add(units).ok_or_else(|| refuse(OVERFLOW))?;
+    terms.remaining_units.set(left);
+    voucher.close(&mut buyer);
+    Ok(())
+}
+
+/// Accounts: config, authority (signs). Data: 1 to sell, 0 to pause.
+fn toggle_active(input: Input<2>) -> Result<(), u64> {
+    let Input { accounts: [mut config, owner], data, program } = input;
+    let status = Args::new(data).u8().map_err(|_| BAD_ARGUMENTS)?;
+    if status > 1 {
+        return Err(refuse(BAD_ARGUMENTS));
+    }
+    let at = terms_at(&config, program)?;
+    signer(&owner)?;
+    writable(&config)?;
+    if !same(authority(&config)?, owner.key()) {
+        return Err(refuse(HAS_ONE));
+    }
+    terms(&mut config, at).is_active = status;
+    Ok(())
+}
